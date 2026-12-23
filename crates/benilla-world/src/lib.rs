@@ -84,6 +84,34 @@ pub mod testing {
         particle_def(ParticleShape::Plane)
     }
 
+    /// A steady white trail: 20 edges a second that live one second, 0.1 yd to each side.
+    pub fn plain_ribbon_def() -> benilla_formats::RibbonEmitterDef {
+        fn steady<V>(value: V) -> benilla_formats::ValueTrack<V> {
+            benilla_formats::ValueTrack {
+                keys: vec![(0, value)],
+                interp: 0,
+            }
+        }
+        benilla_formats::RibbonEmitterDef {
+            bone: 0,
+            position: [0.0; 3],
+            texture: None,
+            blend: benilla_formats::ParticleBlend::Add,
+            blend_mode: None,
+            color: steady([1.0; 3]),
+            alpha: steady(1.0),
+            height_above: steady(0.1),
+            height_below: steady(0.1),
+            edges_per_second: 20.0,
+            edge_lifetime: 1.0,
+            gravity: 0.0,
+            tile_rows: 1,
+            tile_cols: 1,
+            tex_slot: 0,
+            visible: None,
+        }
+    }
+
     /// A bind-pose [`crate::rig_anim::RigPose`] with one root-parented joint per entry, for tests
     /// that resolve anchors (they spawn on demand through `RigPose::anchor_for`).
     pub fn test_rig_pose(

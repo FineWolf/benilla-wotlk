@@ -1171,6 +1171,8 @@ pub(super) fn sync_glue_scene(
             scene.root,
             &booth.layer,
             Some(&light),
+            // One authored clip loops forever, as a doodad's does.
+            benilla_world::particles::EmitClock::Pinned,
             &model.emitters,
         );
         if emitters > 0 {
@@ -1796,6 +1798,8 @@ pub(super) fn sync_glue_pet(
         scene.pet_root,
         &booth.layer,
         Some(&light),
+        // One authored clip loops forever, as a doodad's does.
+        benilla_world::particles::EmitClock::Pinned,
         &pet.emitters,
     );
     // `anchor` writes the pose buffer, `finish` commits it.
