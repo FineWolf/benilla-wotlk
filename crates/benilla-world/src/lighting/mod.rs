@@ -17,6 +17,8 @@ mod sh; // the model SH probe fold
 pub use blob::LightBlob;
 pub(crate) use character_ambient::unit_ambient;
 pub use character_ambient::CharacterAmbient;
+#[cfg(test)]
+pub(crate) use global_light::mark_drawn_lights;
 pub use global_light::{
     in_scene_table, new_shared_light_buffer, LightDrawn, LightOwner, LightRooms, SharedLightBuffer,
     WorldPointLight,
