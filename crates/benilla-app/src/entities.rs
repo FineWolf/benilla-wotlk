@@ -620,11 +620,7 @@ pub(crate) struct Arrival(pub(crate) f32);
 #[derive(Component)]
 pub(crate) struct NoBlobShadow;
 
-/// A unit whose map entity was made with the flag `0x2000` (`0x781ac6`), under which it is given no
-/// liquid row's flags (`0x7a1c44`): its template's `type_flags` had `0x400000` as it was created
-/// (`0x743853`). It still finds the liquid itself.
-#[derive(Component)]
-pub(crate) struct NoLiquidFlags;
+pub(crate) use benilla_world::world_unit::NoLiquidFlags;
 
 /// The entities whose [`NetEntity`] was added this frame, in the order they were created: the add
 /// observer pushes them so the map link sequence keeps 12340's create order.
@@ -1950,6 +1946,10 @@ mod world_unit_tests {
         let mut app = App::new();
         let plain = app.world_mut().spawn(net(EntityKind::Unit, 1.25)).id();
         let chest = app.world_mut().spawn(net(EntityKind::GameObject, 1.0)).id();
+        let unflagged = app
+            .world_mut()
+            .spawn((net(EntityKind::Unit, 1.0), NoLiquidFlags))
+            .id();
         let me = app
             .world_mut()
             .spawn((
@@ -1983,6 +1983,11 @@ mod world_unit_tests {
                 .wades,
             "…but a chest standing in a lake makes no ripple"
         );
+        // The shadow maps tell a creature from an object by this field, indoors as out.
+        let unflagged = w
+            .get::<benilla_world::world_unit::WorldUnit>(unflagged)
+            .expect("a unit without the liquid's flags is a body all the same");
+        assert!(unflagged.wades && unflagged.character_light, "and a unit");
 
         let mine = w
             .get::<benilla_world::world_unit::WorldUnit>(me)
