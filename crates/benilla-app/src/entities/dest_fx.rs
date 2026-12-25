@@ -6,7 +6,7 @@
 use bevy::prelude::*;
 
 use crate::creature_anim::{
-    EffectListClear, KitEffectClear, LoopHold, SpellGoTargets, SpellKitSound, SpellVisuals,
+    EffectListClear, FxStage, KitEffectClear, LoopHold, SpellGoTargets, SpellKitSound, SpellVisuals,
 };
 use crate::net::{NetEntity, ObjectStore};
 use benilla_protocol::messages::ObjectType;
@@ -14,6 +14,7 @@ use benilla_protocol::EntityKind;
 
 use super::spell_fx::{
     attach_effect_visuals, burst_decay, end_root, ensure_model, release_root, FxMaterials, SpellFx,
+    ANIM_HOLD,
 };
 
 /// The `CharProcType` whose first kit slot the emitter takes (`0x705000`).
@@ -57,6 +58,9 @@ pub(crate) struct GroundFx {
     kit_id: u32,
     /// One pass and then the model's `Decay`, if it has one (`0x744870`): a burst, not a shard.
     decays: bool,
+    /// A DynamicObject's own model: its first sequence once, then its `Hold` or, without one, `Stand`
+    /// for ever (`0x704af0`).
+    area: bool,
     /// Its flat quads project as ground decals, as a dest-anchored spell effect's do.
     ground_anchor: bool,
 }
@@ -95,10 +99,23 @@ impl GroundFx {
             owner: None,
             kit_id: 0,
             decays: false,
+            area: false,
             ground_anchor: true,
         }
     }
+
+    /// A DynamicObject's own model.
+    fn area(path: String) -> Self {
+        Self {
+            area: true,
+            ..Self::new(path, true)
+        }
+    }
 }
+
+/// `AnimationData.dbc` 127 `Birth`, which a DynamicObject's model plays ahead of the rest if it has
+/// one (`0x704ed2`-`0x704f03`).
+const ANIM_BIRTH: u16 = 127;
 
 /// Visual B, a DynamicObject's shard emitter. It dies with the anchor; its shards are free entities
 /// that run out their own lifetimes.
@@ -302,7 +319,7 @@ pub(super) fn arm_ground_effects(
             });
             let child = commands
                 .spawn((
-                    GroundFx::new(path, true),
+                    GroundFx::area(path),
                     Transform::from_rotation(Quat::from_rotation_y(facing))
                         .with_scale(Vec3::splat(scale)),
                     Visibility::default(),
@@ -488,6 +505,13 @@ pub(super) fn attach_ground_fx_models(
             let Some(dm) = fx.models.get(&inst.path) else {
                 continue; // unreachable: just inserted
             };
+            // An area's completion callback plays `Hold` if the model has it, else `Stand`
+            // (`0x704a00`); the bit it tests is `Hold`'s, set as the model loads (`0x704db4`-
+            // `0x704dca`). No stock model has a `Birth` and no `Hold`.
+            let stage = inst.area.then(|| {
+                let hold = dm.animations.as_ref().and_then(|a| a.find(ANIM_HOLD));
+                hold.map_or(FxStage::Relive, |_| FxStage::State)
+            });
             if !attach_effect_visuals(
                 &mut commands,
                 entity,
@@ -498,7 +522,7 @@ pub(super) fn attach_ground_fx_models(
                 // Chained to nothing: its trail stays world-frozen and its pool finishes in place.
                 super::spell_fx::EffectHost::default(),
                 // Not a kit effect on a unit: its own span clock, the plain single-clip arm.
-                None,
+                stage,
                 &mut FxMaterials {
                     store: &mut wow_materials,
                     tint: &mut tint_reg,
@@ -507,11 +531,13 @@ pub(super) fn attach_ground_fx_models(
                 },
                 &ibps,
                 &mut palettes,
-                None,
+                inst.area.then_some(ANIM_BIRTH),
             ) {
                 continue; // model still building
             }
             inst.spawned = true;
+            // An area's lifecycle re-arms its sequences.
+            inst.loop_armed = inst.area;
             if !inst.looping {
                 // One pass of the first sequence, as `spell_fx`'s span clock times a kit.
                 let span = dm.first_seq_span.unwrap_or(super::spell_fx::FALLBACK_SPAN);
@@ -519,8 +545,7 @@ pub(super) fn attach_ground_fx_models(
             }
             continue; // the AnimationPlayer lands next frame
         }
-        // The reference re-fires on completion, the hardcoded sequence `0x9e` when `obj+0x190` bit
-        // 1 is set (its source untraced); this repeats the first clip.
+        // A held model that is no DynamicObject's repeats its first clip.
         if inst.looping && !inst.loop_armed {
             if let Some(player) = player_at_end.as_deref_mut() {
                 for (_, anim) in player.playing_animations_mut() {
@@ -1107,5 +1132,116 @@ mod tests {
         // Unclamped, as the record's integer reaches the multiply.
         assert!(near(shard_rate_scale(Some(18)), 1.9));
         assert_eq!(shard_rate_scale(None), 1.0);
+    }
+
+    /// The sequences a DynamicObject's model plays in 30 steps of 1/4 s, one after the other, whose
+    /// sequences last a second each, and the steps in which one was started.
+    fn area_plays(clips: &[benilla_assets::AnimClip]) -> (Vec<u16>, Vec<u32>) {
+        use bevy::time::TimeUpdateStrategy;
+        const PATH: &str = "Spells\\Area.m2";
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+            .insert_resource(TimeUpdateStrategy::ManualDuration(
+                std::time::Duration::from_millis(250),
+            ))
+            .init_asset::<Image>()
+            .init_asset::<Mesh>()
+            .init_asset::<benilla_assets::M2Model>()
+            .init_asset::<benilla_assets::materials::WowModelMaterial>()
+            .init_asset::<bevy::mesh::skinning::SkinnedMeshInverseBindposes>()
+            .init_resource::<SpellFx>()
+            .init_resource::<super::super::spell_fx::FxTintAnims>()
+            .init_resource::<benilla_world::doodad_anim::UvAnimMaterials>()
+            .init_resource::<benilla_world::mat_anim_table::MatAnimTable>()
+            .init_resource::<benilla_world::rig_palette::RigPalettes>()
+            .init_resource::<benilla_assets::AnimRng>()
+            .add_message::<crate::creature_anim::UnitEffectClear>()
+            .add_systems(
+                Update,
+                (
+                    attach_ground_fx_models,
+                    super::super::spell_fx::advance_fx_anim,
+                )
+                    .chain(),
+            );
+        app.world_mut().resource_mut::<SpellFx>().models.insert(
+            PATH.to_string(),
+            super::super::display::DisplayModel {
+                animations: Some(super::super::spell_fx::lifecycle_tests::test_anims(clips)),
+                skeleton: benilla_assets::ModelSkeleton {
+                    joints: vec![benilla_assets::ModelJoint {
+                        parent: -1,
+                        local_translation: Vec3::ZERO,
+                        billboard: None,
+                        parent_arm: None,
+                    }],
+                    spine_bone: None,
+                    head_bone: None,
+                    wheel_bones: [None; 8],
+                },
+                ..super::super::display::empty_display()
+            },
+        );
+        let object = app.world_mut().spawn(Transform::default()).id();
+        let model = app
+            .world_mut()
+            .spawn((
+                GroundFx::area(PATH.to_string()),
+                Transform::default(),
+                Visibility::default(),
+            ))
+            .id();
+        app.world_mut().entity_mut(object).add_child(model);
+        let (mut plays, mut starts) = (Vec::new(), Vec::new());
+        for step in 0..30 {
+            app.update();
+            let world = app.world_mut();
+            let mut player = world.get_mut::<AnimationPlayer>(model).expect("a rig");
+            let playing: Vec<u16> = clips
+                .iter()
+                .filter(|c| player.animation(c.node).is_some())
+                .map(|c| c.anim_id)
+                .collect();
+            assert_eq!(playing.len(), 1, "one sequence at a time: {playing:?}");
+            plays.push(playing[0]);
+            // Nothing advances the player here, so only a start puts it back to 0.
+            for (_, anim) in player.playing_animations_mut() {
+                if anim.seek_time() == 0.0 {
+                    starts.push(step);
+                }
+                anim.seek_to(0.5);
+            }
+        }
+        (plays, starts)
+    }
+
+    /// `0x704af0`: after its first pass a DynamicObject's model plays `Hold` for ever if it has one,
+    /// else `Stand`; a `Birth` goes ahead of both (`0x704ed2`).
+    #[test]
+    fn an_area_settles_into_its_hold_or_stands_for_ever() {
+        use super::super::spell_fx::lifecycle_tests::clip;
+        let settled = |clips: &[_]| {
+            let (mut plays, starts) = area_plays(clips);
+            assert_eq!(plays.len(), 30, "nothing ends it");
+            assert!((6..=8).contains(&starts.len()), "one a second: {starts:?}");
+            plays.dedup();
+            plays
+        };
+        for looping in [false, true] {
+            let stand = clip(0, 0, looping);
+            assert_eq!(
+                settled(&[stand.clone(), clip(ANIM_HOLD, 1, true)]),
+                [0, ANIM_HOLD]
+            );
+            assert_eq!(settled(&[stand]), [0]);
+        }
+        assert_eq!(
+            settled(&[
+                clip(ANIM_BIRTH, 0, false),
+                clip(0, 1, true),
+                clip(ANIM_HOLD, 2, true)
+            ]),
+            [ANIM_BIRTH, ANIM_HOLD]
+        );
     }
 }
