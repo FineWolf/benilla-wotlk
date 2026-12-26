@@ -203,6 +203,11 @@ pub(crate) fn attach_effect_visuals(
             .entity(root)
             .insert(benilla_world::scene_list::DetachedModel);
     }
+    if dm.own_look {
+        commands
+            .entity(root)
+            .insert(benilla_world::model_fade::OwnLook);
+    }
     if !dm.attachment_visibility.is_empty() {
         commands
             .entity(root)
@@ -3119,6 +3124,10 @@ pub(super) fn plain_effects() -> (benilla_assets::ModelEmitter, benilla_assets::
 #[cfg(test)]
 #[path = "host_sort_tests.rs"]
 mod host_sort_tests;
+
+#[cfg(test)]
+#[path = "host_look_tests.rs"]
+mod host_look_tests;
 
 #[cfg(test)]
 #[path = "link_1800_tests.rs"]
