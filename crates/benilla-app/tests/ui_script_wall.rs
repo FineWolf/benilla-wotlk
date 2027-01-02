@@ -6,7 +6,7 @@
 //! comment). `CEILING` is the standing count of gameplay files and `SLACK` how far under it the
 //! count may sit, as in `world_api_wall.rs`. `WOW_UISCRIPT_DUMP=1` prints the files.
 //!
-//! Window feeds (`windows/`, `ui/`), `dev/capture/` probes and test modules are reported; only
+//! Frame feeds (`frames/`, `ui_host/`), `dev/capture/` probes and test modules are reported; only
 //! gameplay files, the ones that can reach zero, are gated.
 
 use std::path::{Path, PathBuf};
@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 enum Family {
     /// Gameplay code that knows the FrameXML VM exists: the one family this wall gates.
     Game,
-    /// `windows/` and `ui/`, a window's feed: the legitimate caller. Reported, never gated.
+    /// `frames/` and `ui_host/`, a frame's feed: the legitimate caller. Reported, never gated.
     Feed,
     /// `dev/capture/`, a live probe that asks the stock binding on purpose. Reported.
     Probe,
@@ -24,7 +24,7 @@ enum Family {
     Test,
 }
 
-/// Modules under `windows/` and `ui/` that are no window's feed: counted with the gameplay files.
+/// Modules under `frames/` and `ui_host/` that are no frame's feed: counted with the gameplay files.
 const GATED: &[&str] = &[
     "ui_host/banned_addons",
     "ui_host/cursor",
@@ -39,9 +39,9 @@ const GATED: &[&str] = &[
     "ui_host/text_filter",
     "ui_host/textinput",
     "ui_host/world_backdrop",
-    "windows/minimap",
-    "windows/tutorial",
-    "windows/world_state",
+    "frames/minimap",
+    "frames/tutorial",
+    "frames/world_state",
 ];
 
 fn is_feed(rel: &str) -> bool {
@@ -49,7 +49,7 @@ fn is_feed(rel: &str) -> bool {
         rel.strip_prefix(m)
             .is_some_and(|rest| rest.starts_with(['/', '.']))
     };
-    (under("windows") || under("ui_host")) && !GATED.iter().any(|m| under(m))
+    (under("frames") || under("ui_host")) && !GATED.iter().any(|m| under(m))
 }
 
 fn family(rel: &str) -> Family {
@@ -67,19 +67,17 @@ fn family(rel: &str) -> Family {
 
 /// The standing count of `Game` files; raise it only with the reason written down.
 ///
-/// - The vehicle (#632) adds 3: `units/vehicle.rs`, `units/vehicle/aim.rs` and
-///   `units/vehicle/control.rs` fire `VEHICLE_UPDATE`, `VEHICLE_ANGLE_SHOW`, `VEHICLE_POWER_SHOW`
-///   and `VEHICLE_ANGLE_UPDATE` on the mover change and on each pitch step, the frame the reference
-///   fires them (`0x747f40`, `0x5fa910`), where a model value would land them a feed pass later.
-const CEILING: usize = 35;
+/// A verb acts inside its call, and an engine step raises its events inside the code that raises
+/// them, whose listeners run before it goes on (`0x81b530`). So these files hold the VM: the key
+/// bindings, the CVars and the video settings, the casts and the combat log, the target's clicks
+/// and verbs, the vehicles and nameplates, the minimap, and the harnesses that drive a client.
+const CEILING: usize = 54;
 
 /// How far under [`CEILING`] the count may sit before the test asks for the ceiling to follow it.
 const SLACK: usize = 4;
 
-/// Whether the ceiling fails or only warns. Off while #1245 moves the verbs onto the live view:
-/// its pieces move this count in parallel and each edits [`CEILING`]. #1333 turns it back on once
-/// the epic lands.
-const ENFORCED: bool = false;
+/// Whether the ceiling fails or only warns.
+const ENFORCED: bool = true;
 
 #[test]
 fn the_vm_is_named_by_no_more_files_than_the_ceiling_says() {
@@ -121,7 +119,7 @@ fn the_vm_is_named_by_no_more_files_than_the_ceiling_says() {
             "{n} gameplay files outside ui_host/script/ and the feeds name UiScript; the \
          ceiling is {CEILING}.\nA new file learned that the FrameXML VM exists. The line is that \
          only the feed layer may know: feed a model value instead, or — if this file genuinely is \
-         feed code — it belongs under `windows/`, and a probe under `dev/capture/`. Raise CEILING \
+         feed code — it belongs under `frames/`, and a probe under `dev/capture/`. Raise CEILING \
          here only with the reason, the way world_api_wall.rs requires.\nWOW_UISCRIPT_DUMP=1 lists \
          the files by family."
         ));
@@ -137,7 +135,7 @@ fn the_vm_is_named_by_no_more_files_than_the_ceiling_says() {
         assert!(problems.is_empty(), "{}", problems.join("\n"));
     }
     for message in problems {
-        eprintln!("warning (not enforced, #1333): {message}");
+        eprintln!("warning (not enforced): {message}");
     }
 }
 

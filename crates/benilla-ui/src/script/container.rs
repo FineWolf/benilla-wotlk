@@ -148,7 +148,7 @@ pub struct RandomPropertyView {
 /// One bag's snapshot: its name, capacity, and occupied slots (1-based).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ContainerState {
-    /// `GetBagName` (the bag item's own name; the backpack is the client-local "Backpack").
+    /// `GetBagName` for bags 1..11, the bag item's own name; no other container carries one.
     pub name: Option<String>,
     pub num_slots: u32,
     pub slots: std::collections::HashMap<u32, ContainerSlot>,
@@ -218,6 +218,24 @@ pub(crate) fn live_slot(model: &super::Model, bag: i64, slot: u32) -> Option<Con
             .and_then(|c| c.slots.get(&slot))
             .cloned(),
     }
+}
+
+/// Whether Lua bag `bag` names the player's own slot array to the bag slot resolver (`0x5d7380`):
+/// -3 (the second case of the table at `0x5d748c`) and every id below -4 (`0x5d7401`) read player
+/// slot `slot - 1` as it is (`0x5d746f`), within the array's 150 slots (`0x5d747e`). `i32::MIN` is
+/// not one: its `bag - 1` wraps to `i32::MAX`, past the bags (`0x5d73d7`, `0x5d742e`).
+pub fn player_array_bag(bag: i64) -> bool {
+    bag == -3 || (bag < -4 && bag > i64::from(i32::MIN))
+}
+
+/// A slot as the verbs that pick up, split or use its item read it: [`index_slot`], but empty for
+/// a player-array bag ([`player_array_bag`]). 12340 acts on that player slot's item; here the moves
+/// and uses have no position for it, so these verbs find the slot empty, as before.
+pub(crate) fn acting_slot(model: &super::Model, bag: i64, slot: u32) -> Option<ContainerSlot> {
+    if player_array_bag(bag) {
+        return None;
+    }
+    index_slot(model, bag, slot)
 }
 
 /// The `(bag, slot)` pair of the container bindings, read by 12340's shared helper (`0x5d73a0`)
@@ -482,7 +500,7 @@ pub(super) fn bag_slot_locked(
 
 /// The slot's item taken with no item and no virtual item held (`0x5d8110`-`0x5d822f`): an empty slot does nothing; a targeting cursor stops (`0x5d811f`); repair mode repairs the item (`0x5d812c`); an armed gift wrap wraps it (`0x5d81e1`); else an unlocked item goes up through the setter and locks (`0x5d8208`, `0x5d8228`, `0x5d822f`).
 fn take_slot_item(model: &mut crate::script::ModelGuard<'_>, bag: i64, slot: u32) {
-    let Some(s) = index_slot(model, bag, slot).filter(|s| s.item_id != 0) else {
+    let Some(s) = acting_slot(model, bag, slot).filter(|s| s.item_id != 0) else {
         return;
     };
     if super::spellbook::targeting().active {
@@ -570,7 +588,7 @@ pub(super) fn pickup_container_item(
         }
         Some(CursorPayload::Item(held)) => {
             // A locked item in the slot refuses the swap, the cursor as it was (`0x5d82a4`).
-            let refused = index_slot(model, bag, slot)
+            let refused = acting_slot(model, bag, slot)
                 .is_some_and(|d| d.item_id != 0 && bag_slot_locked(model, bag, slot, &d));
             if refused {
                 return;
@@ -882,11 +900,20 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             // `is-number` or the usage error (`0x5d8c89`), then `_ftol2` (`0x5d8ccc`).
             let bag = super::binding_abi::ftol_arg(lua, bag, "Usage: GetBagName(index)")?;
             let bag = i64::from(bag);
-            let name = {
+            // The backpack is named by a global (`0x5d8cd1`-`0x5d8cf9`), bags 1..11 by their item,
+            // and any other id is nil (`0x5d8cfa`).
+            let found = {
                 let model = lua
                     .app_data_ref::<crate::script::ModelCell>()
                     .expect("model app_data");
-                index_bag(&model, bag).and_then(|c| c.name.clone())
+                (0..=11)
+                    .contains(&bag)
+                    .then(|| index_bag(&model, bag))
+                    .flatten()
+            };
+            let name = match found {
+                Some(_) if bag == 0 => Some(super::get_text::global_text(lua, "BACKPACK_TOOLTIP")),
+                found => found.and_then(|c| c.name),
             };
             match name {
                 Some(n) => Ok(Value::String(lua.create_string(&n)?)),
@@ -1011,7 +1038,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
 
     // GetContainerItemID(bag, slot) (`0x5d7d00`): the entry, or no value for an empty
-    // or unresolved slot.
+    // or unresolved slot (it returns 0 values, not a nil: `0x5d7d7d`).
     lua.globals().set(
         "GetContainerItemID",
         lua.create_function(|lua, (bag, slot): (Value, Value)| {
@@ -1049,7 +1076,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                 cursor::clear_cursor(&mut model);
                 // The item lookup and its lock test (`0x5d86fc`, `0x5d8713`): an empty or locked slot
                 // returns before every arm.
-                let Some(s) = index_slot(&model, bag, slot) else {
+                let Some(s) = acting_slot(&model, bag, slot) else {
                     return Ok(());
                 };
                 if bag_slot_locked(&model, bag, slot, &s) {
@@ -1129,6 +1156,15 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                 bag_slot_args(lua, bag, slot, "Usage: PickupContainerItem(index, slot)")?;
             // `0x5d8046`: refuses without player control (`0xbcfb8c`) off a taxi flight.
             if !crate::script::live::has_item_control() {
+                return Ok(());
+            }
+            // `0x5d8086`-`0x5d80ae`: the bank container's slots 1-28, our player's slots 39-66
+            // (`0x5d7419`), refuse the whole call while no banker is set (`0xbeb9a0`), before the
+            // cursor is read, so a held item's swap or split carry goes nowhere too.
+            if bag == crate::frames::items::BANK_CONTAINER
+                && (1..=28).contains(&slot)
+                && crate::script::read_live(|l| l.banker().is_none()) == Some(true)
+            {
                 return Ok(());
             }
             pickup_container_item(&mut crate::script::model_mut_of(lua), bag, slot);
@@ -1339,6 +1375,30 @@ mod tests {
         assert!(s.cursor_payload().is_some(), "a plain pickup, as before");
     }
 
+    /// `GetBagName(0)` reads `BACKPACK_TOOLTIP` at the call (`0x5d8cd9`-`0x5d8ce8`); the bank and
+    /// the keyring push one nil (`0x5d8cfa` -> `0x5d8d6c`).
+    #[test]
+    fn the_backpack_is_named_by_its_global_and_the_bank_and_keyring_by_nil() {
+        let mut s = UiScript::new().unwrap();
+        for bag in [0, -1, -2] {
+            s.set_container(bag, Some(backpack()));
+        }
+        s.run("BACKPACK_TOOLTIP = 'Sac à dos'").unwrap();
+        assert_eq!(
+            s.eval::<String>("return GetBagName(0)").unwrap(),
+            "Sac à dos"
+        );
+        for bag in [-1, -2] {
+            assert!(s
+                .eval::<bool>(&format!(
+                    "return select('#', GetBagName({bag})) == 1 and GetBagName({bag}) == nil"
+                ))
+                .unwrap());
+        }
+        s.run("BACKPACK_TOOLTIP = nil").unwrap();
+        assert_eq!(s.eval::<String>("return GetBagName(0)").unwrap(), "");
+    }
+
     #[test]
     fn container_snapshot_reads() {
         let mut s = UiScript::new().unwrap();
@@ -1348,6 +1408,7 @@ mod tests {
             .unwrap());
 
         s.set_container(0, Some(backpack()));
+        s.run("BACKPACK_TOOLTIP = 'Backpack'").unwrap();
         assert_eq!(s.eval::<i64>("return GetContainerNumSlots(0)").unwrap(), 16);
         assert_eq!(
             s.eval::<String>("return GetBagName(0)").unwrap(),
@@ -1425,6 +1486,38 @@ mod tests {
             .unwrap());
         assert!(s
             .eval::<bool>("return GetContainerItemInfo(0, 2) == nil")
+            .unwrap());
+    }
+
+    /// `GetContainerItemID` (`0x5d7d00`) pushes the entry and returns 1 value only when the slot
+    /// resolves (`0x5d7380`) to an item object (`0x754390`); any other slot returns 0 values, not
+    /// a nil, so `tostring` of it raises.
+    #[test]
+    fn getcontaineritemid_gives_12340s_no_value_for_an_empty_slot() {
+        let mut s = UiScript::new().unwrap();
+        s.set_container(0, Some(backpack()));
+        for (args, n) in [
+            ("0, 1", 1),
+            ("0, 4", 1),
+            ("0, 2", 0),
+            ("0, 3", 0),
+            ("0, 99", 0),
+            ("7, 1", 0),
+            ("0, 2^32 + 1", 0),
+        ] {
+            assert_eq!(
+                s.eval::<i64>(&format!("return select('#', GetContainerItemID({args}))"))
+                    .unwrap(),
+                n,
+                "GetContainerItemID({args})"
+            );
+        }
+        assert_eq!(
+            s.eval::<i64>("return GetContainerItemID(0, 1)").unwrap(),
+            117
+        );
+        assert!(s
+            .eval::<bool>("return not pcall(tostring, GetContainerItemID(0, 2))")
             .unwrap());
     }
 
